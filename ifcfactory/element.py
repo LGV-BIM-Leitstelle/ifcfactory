@@ -40,6 +40,7 @@ import ifcopenshell.api.root
 import ifcopenshell.api.spatial
 import ifcopenshell.api.type
 import ifcopenshell.guid
+import ifcopenshell.util.element
 import ifcopenshell.util.representation
 import ifcopenshell.util.shape_builder
 from pydantic import Field, model_validator
@@ -60,6 +61,23 @@ from ._internal.pset_base import PropertySetTemplate
 
 # IFC4 schema is constant — fetch once at import time instead of per-element
 _IFC4_SCHEMA = ifcopenshell.ifcopenshell_wrapper.schema_by_name("IFC4")  # type: ignore
+
+
+def _ensure_object_placement(model: ifcopenshell.file, product: ifcopenshell.entity_instance) -> None:
+    """Give ``product`` an identity ``IfcLocalPlacement`` when it has none.
+
+    ``assign_container`` / ``assign_object`` only parent child placements when
+    the container already has one. Creating it first lets that pass hang the
+    products; a second ``edit_object_placement`` per child is then unnecessary.
+    A missing placement of the spatial parent (e.g. the site of a building) is
+    created first, so the new placement hangs on it as well.
+    """
+    if getattr(product, "ObjectPlacement", None) is not None:
+        return
+    parent = ifcopenshell.util.element.get_container(product) or ifcopenshell.util.element.get_aggregate(product)
+    if parent is not None and parent.is_a("IfcProduct"):
+        _ensure_object_placement(model, parent)
+    ifcopenshell.api.geometry.edit_object_placement(model, product=product)
 
 
 class BIMFactoryElement(Primitive, ElementInterface):
@@ -190,7 +208,7 @@ class BIMFactoryElement(Primitive, ElementInterface):
             element = ifcopenshell.api.root.create_entity(model, ifc_class=self.type)
             element.GlobalId = self.guid
             element.Name = self.name
-        ifcopenshell.api.geometry.edit_object_placement(model, product=element)
+        _ensure_object_placement(model, element)
         if child_type is RepresentationItem:
             body = ifcopenshell.util.representation.get_context(model, "Model", "Body", "MODEL_VIEW")
             rep = builder.get_representation(context=body, items=[ch.build(model) for ch in self.children])
@@ -256,6 +274,7 @@ class BIMFactoryElement(Primitive, ElementInterface):
         items: List[Union[RepresentationItem, ElementInterface]],
         on_progress: Optional[Callable[[], None]] = None,
         qsets: bool = False,
+        placement_rel_to_container: bool = False,
     ) -> List[ifcopenshell.entity_instance]:
         """Build multiple elements and assign them all to `inst` in one batched call.
 
@@ -284,6 +303,12 @@ class BIMFactoryElement(Primitive, ElementInterface):
                 All `BIMFactoryElement` items should have `qsets=False` when
                 using this option to avoid double quantification. Defaults to
                 `False`.
+            placement_rel_to_container: When `True`, give `inst` an identity
+                placement if it has none, so `assign_container` / `assign_object`
+                hang each product on `inst` (world coordinates stay the same).
+                The created placement sits at the world origin, not relative
+                to a placed parent of `inst`. Defaults to `False`: if `inst`
+                has no placement, products stay in the world coordinate system.
 
         Returns:
             List of built IFC entity instances in the same order as `items`.
@@ -298,6 +323,8 @@ class BIMFactoryElement(Primitive, ElementInterface):
                 if on_progress is not None:
                     on_progress()
             if entities:
+                if placement_rel_to_container:
+                    _ensure_object_placement(model, inst)
                 if is_hierarchy(inst) and all(map(is_hierarchy, entities)):
                     ifcopenshell.api.aggregate.assign_object(model, products=entities, relating_object=inst)
                 else:
